@@ -965,6 +965,7 @@ static int nau8822_set_bias_level(struct snd_soc_component *component,
 {
 	struct nau8822 *nau8822 = snd_soc_component_get_drvdata(component);
 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	unsigned int buf;
 
 	switch (level) {
 	case SND_SOC_BIAS_ON:
@@ -992,10 +993,13 @@ static int nau8822_set_bias_level(struct snd_soc_component *component,
 			snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
 			clk_disable_unprepare(nau8822->mclk);
 
+		buf = NAU8822_IOBUF_EN | NAU8822_ABIAS_EN;
+		/* Boosted outputs tie off to 1.5x VREF when disabled */
+		if (nau8822->spk_boost)
+			buf |= NAU8822_DCBUF_EN;
+
 		snd_soc_component_update_bits(component,
-			NAU8822_REG_POWER_MANAGEMENT_1,
-			NAU8822_IOBUF_EN | NAU8822_ABIAS_EN,
-			NAU8822_IOBUF_EN | NAU8822_ABIAS_EN);
+			NAU8822_REG_POWER_MANAGEMENT_1, buf, buf);
 
 		if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF) {
 			snd_soc_component_update_bits(component,
@@ -1191,7 +1195,7 @@ static int nau8822_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
 	struct nau8822 *nau8822 = dev_get_platdata(dev);
-	int ret, i;
+	int ret, i, vddspk;
 
 	if (!nau8822) {
 		nau8822 = devm_kzalloc_obj(dev, *nau8822);
@@ -1212,6 +1216,11 @@ static int nau8822_i2c_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
+	/* Leave gain boost off if the VDDSPK voltage is unknown */
+	vddspk = regulator_get_voltage(nau8822->supplies[NAU8822_SUPPLY_VDDSPK].consumer);
+	if (vddspk == -EPROBE_DEFER)
+		return vddspk;
+
 	nau8822->regmap = devm_regmap_init_i2c(i2c, &nau8822_regmap_config);
 	if (IS_ERR(nau8822->regmap)) {
 		ret = PTR_ERR(nau8822->regmap);
@@ -1231,6 +1240,19 @@ static int nau8822_i2c_probe(struct i2c_client *i2c)
 	if (ret != 0) {
 		dev_err(&i2c->dev, "Failed to issue reset: %d\n", ret);
 		goto err_reg;
+	}
+
+	if (vddspk > 3600000) {
+		ret = regmap_set_bits(nau8822->regmap,
+				      NAU8822_REG_OUTPUT_CONTROL,
+				      NAU8822_SPKBST | NAU8822_AUX2BST |
+				      NAU8822_AUX1BST);
+		if (ret != 0) {
+			dev_err(&i2c->dev, "Failed to enable gain boost: %d\n",
+				ret);
+			goto err_reg;
+		}
+		nau8822->spk_boost = true;
 	}
 
 	ret = devm_snd_soc_register_component(dev, &soc_component_dev_nau8822,
