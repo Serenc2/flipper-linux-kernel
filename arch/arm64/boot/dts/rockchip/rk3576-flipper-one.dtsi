@@ -1379,7 +1379,7 @@
 		interrupt-parent = <&gpio_expander>;
 		interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
 		monitored-battery = <&battery>;
-		power-supplies = <&usbc0>;
+		power-supplies = <&u2phy0_otg>;
 
 		regulators {
 			vusb_typec: vbus {
@@ -1795,6 +1795,7 @@
 };
 
 &u2phy0_otg {
+	power-supplies = <&usbc0>;
 	status = "okay";
 };
 
