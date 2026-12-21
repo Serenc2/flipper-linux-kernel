@@ -829,6 +829,7 @@ static void graph_link_init(struct simple_util_priv *priv,
 
 	dai_link->dai_fmt	= daifmt;
 	dai_link->init		= simple_util_dai_init;
+	dai_link->exit		= simple_util_dai_exit;
 	dai_link->ops		= &graph_ops;
 	if (priv->ops)
 		dai_link->ops	= priv->ops;

@@ -219,6 +219,7 @@ static int simple_link_init(struct simple_util_priv *priv,
 	dai_link->trigger_stop		= trigger_stop;
 
 	dai_link->init			= simple_util_dai_init;
+	dai_link->exit			= simple_util_dai_exit;
 	dai_link->ops			= &simple_ops;
 
 	ret = simple_util_set_dailink_name(priv, dai_link, name);
@@ -662,6 +663,10 @@ static int simple_soc_probe(struct snd_soc_card *card)
 		goto end;
 
 	ret = simple_util_init_aux_jacks(card, PREFIX);
+	if (ret < 0)
+		goto end;
+
+	ret = simple_util_init_link_jacks(card);
 end:
 	return simple_ret(priv, ret);
 }

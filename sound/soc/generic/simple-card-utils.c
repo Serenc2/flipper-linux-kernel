@@ -693,6 +693,88 @@ end:
 	return simple_ret(priv, ret);
 }
 
+/* DPCM back-ends and codec-to-codec links have no PCM to name a jack after */
+static bool simple_util_link_has_pcm(struct snd_soc_pcm_runtime *rtd)
+{
+	return !rtd->dai_link->no_pcm && !rtd->dai_link->c2c_params;
+}
+
+static bool simple_util_has_link_jack(struct simple_util_priv *priv,
+				      struct snd_soc_component *component)
+{
+	int i;
+
+	for (i = 0; i < priv->num_link_jacks; i++)
+		if (priv->link_jacks[i].component == component)
+			return true;
+
+	return false;
+}
+
+static void simple_util_clear_link_jacks(struct snd_soc_pcm_runtime *rtd)
+{
+	struct simple_util_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	int i;
+
+	for (i = 0; i < priv->num_link_jacks; i++)
+		if (priv->link_jacks[i].rtd == rtd)
+			snd_soc_component_set_jack(priv->link_jacks[i].component,
+						   NULL, NULL);
+}
+
+static int simple_util_set_link_jacks(struct snd_soc_pcm_runtime *rtd)
+{
+	struct simple_util_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *dai;
+	int i, ret;
+
+	if (!simple_util_link_has_pcm(rtd))
+		return 0;
+
+	for_each_rtd_codec_dais(rtd, i, dai) {
+		struct snd_soc_component *component = dai->component;
+		struct simple_util_link_jack *ljack;
+		char id[128];
+		int type;
+
+		type = snd_soc_component_get_jack_type(component);
+		if (type <= 0 || simple_util_has_link_jack(priv, component))
+			continue;
+
+		if (priv->num_link_jacks >= priv->max_link_jacks)
+			break;
+
+		/*
+		 * Display audio jacks are named after the PCM, as in HDA. A
+		 * component on several links gets one, named after its first.
+		 */
+		if (type & SND_JACK_VIDEOOUT)
+			snprintf(id, sizeof(id), "HDMI/DP,pcm=%d", rtd->id);
+		else
+			snprintf(id, sizeof(id), "%s-jack", component->name);
+
+		ljack = &priv->link_jacks[priv->num_link_jacks];
+		ret = snd_soc_card_jack_new(rtd->card, id, type, &ljack->jack);
+		if (ret)
+			goto err;
+
+		/* Record before set_jack() so that the error path undoes it */
+		ljack->component = component;
+		ljack->rtd = rtd;
+		priv->num_link_jacks++;
+
+		ret = snd_soc_component_set_jack(component, &ljack->jack, NULL);
+		if (ret)
+			goto err;
+	}
+
+	return 0;
+
+err:
+	simple_util_clear_link_jacks(rtd);
+	return ret;
+}
+
 int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct simple_util_priv *priv = snd_soc_card_get_drvdata(rtd->card);
@@ -712,10 +794,20 @@ int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 	}
 
 	ret = simple_init_for_codec2codec(priv, rtd, props);
+	if (ret < 0)
+		goto end;
+
+	ret = simple_util_set_link_jacks(rtd);
 end:
 	return simple_ret(priv, ret);
 }
 EXPORT_SYMBOL_GPL(simple_util_dai_init);
+
+void simple_util_dai_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	simple_util_clear_link_jacks(rtd);
+}
+EXPORT_SYMBOL_GPL(simple_util_dai_exit);
 
 void simple_util_canonicalize_platform(struct snd_soc_dai_link_component *platforms,
 				       struct snd_soc_dai_link_component *cpus)
@@ -883,6 +975,47 @@ int simple_util_init_aux_jacks(struct snd_soc_card *card, char *prefix)
 }
 EXPORT_SYMBOL_GPL(simple_util_init_aux_jacks);
 
+/* Size the jack array of the DAI link codecs, before the links are set up */
+int simple_util_init_link_jacks(struct snd_soc_card *card)
+{
+	struct simple_util_priv *priv = snd_soc_card_get_drvdata(card);
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *dai;
+	int num = 0;
+	int i;
+
+	priv->num_link_jacks = 0;
+
+	for_each_card_rtds(card, rtd) {
+		if (!simple_util_link_has_pcm(rtd))
+			continue;
+
+		for_each_rtd_codec_dais(rtd, i, dai)
+			if (snd_soc_component_get_jack_type(dai->component) > 0)
+				num++;
+	}
+
+	/* Reuse the array across card rebinds */
+	if (num <= priv->max_link_jacks) {
+		if (num)
+			memset(priv->link_jacks, 0,
+			       num * sizeof(*priv->link_jacks));
+		return 0;
+	}
+
+	devm_kfree(card->dev, priv->link_jacks);
+	priv->max_link_jacks = 0;
+
+	priv->link_jacks = devm_kzalloc_objs(card->dev, *priv->link_jacks, num);
+	if (!priv->link_jacks)
+		return simple_ret(priv, -ENOMEM);
+
+	priv->max_link_jacks = num;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(simple_util_init_link_jacks);
+
 static struct simple_util_dai dummy_util_dais = {
 	.name = "dummy_util_dais",
 };
@@ -1022,6 +1155,10 @@ int graph_util_card_probe(struct snd_soc_card *card)
 		goto end;
 
 	ret = simple_util_init_mic(card, &priv->mic_jack, NULL);
+	if (ret < 0)
+		goto end;
+
+	ret = simple_util_init_link_jacks(card);
 end:
 	return simple_ret(priv, ret);
 }

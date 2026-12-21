@@ -48,6 +48,12 @@ struct simple_util_jack {
 	struct snd_soc_jack_gpio gpio;
 };
 
+struct simple_util_link_jack {
+	struct snd_soc_jack jack;
+	struct snd_soc_component *component;
+	struct snd_soc_pcm_runtime *rtd;
+};
+
 struct prop_nums {
 	int cpus;
 	int codecs;
@@ -73,6 +79,9 @@ struct simple_util_priv {
 	struct simple_util_jack hp_jack;
 	struct simple_util_jack mic_jack;
 	struct snd_soc_jack *aux_jacks;
+	struct simple_util_link_jack *link_jacks;
+	int num_link_jacks;
+	int max_link_jacks;
 	struct snd_soc_dai_link *dai_link;
 	struct simple_util_dai *dais;
 	struct snd_soc_dai_link_component *dlcs;
@@ -167,6 +176,7 @@ void simple_util_shutdown(struct snd_pcm_substream *substream);
 int simple_util_hw_params(struct snd_pcm_substream *substream,
 			  struct snd_pcm_hw_params *params);
 int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd);
+void simple_util_dai_exit(struct snd_soc_pcm_runtime *rtd);
 int simple_util_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				   struct snd_pcm_hw_params *params);
 
@@ -221,6 +231,7 @@ int simple_util_init_jack(struct snd_soc_card *card,
 			       int is_hp, char *prefix, char *pin);
 void simple_util_remove_jack(struct simple_util_jack *sjack);
 int simple_util_init_aux_jacks(struct snd_soc_card *card, char *prefix);
+int simple_util_init_link_jacks(struct snd_soc_card *card);
 int simple_util_init_priv(struct simple_util_priv *priv,
 			       struct link_info *li);
 void simple_util_remove(struct platform_device *pdev);
