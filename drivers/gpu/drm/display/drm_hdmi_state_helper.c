@@ -598,6 +598,11 @@ hdmi_clock_valid(const struct drm_connector *connector,
 		return MODE_OK;
 	}
 
+	/* Rates above 340 MHz need scrambling, which is set up through SCDC */
+	if (clock > HDMI_1_3_TMDS_CHAR_RATE_MAX_HZ &&
+	    !info->hdmi.scdc.scrambling.supported)
+		return MODE_CLOCK_HIGH;
+
 	if (funcs && funcs->tmds_char_rate_valid) {
 		status = funcs->tmds_char_rate_valid(connector, mode, clock);
 		if (status != MODE_OK)
