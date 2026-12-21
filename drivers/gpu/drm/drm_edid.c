@@ -97,6 +97,8 @@ enum drm_edid_internal_quirk {
 	EDID_QUIRK_NON_DESKTOP,
 	/* Cap the DSC target bitrate to 15bpp */
 	EDID_QUIRK_CAP_DSC_15BPP,
+	/* SCDC works, though the HDMI Forum VSDB leaves SCDC_Present clear */
+	EDID_QUIRK_FORCE_SCDC,
 };
 
 #define MICROSOFT_IEEE_OUI	0xca125c
@@ -184,6 +186,8 @@ static const struct edid_quirk {
 } edid_quirk_list[] = {
 	/* Acer AL1706 */
 	EDID_QUIRK('A', 'C', 'R', 44358, BIT(EDID_QUIRK_PREFER_LARGE_60)),
+	/* Acer V277U */
+	EDID_QUIRK('A', 'C', 'R', 0x0669, BIT(EDID_QUIRK_FORCE_SCDC)),
 	/* Acer F51 */
 	EDID_QUIRK('A', 'P', 'I', 0x7602, BIT(EDID_QUIRK_PREFER_LARGE_60)),
 
@@ -6397,7 +6401,8 @@ static void drm_parse_hdmi_forum_scds(struct drm_connector *connector,
 
 	info->has_hdmi_infoframe = true;
 
-	if (hf_scds[6] & 0x80) {
+	if (hf_scds[6] & 0x80 ||
+	    drm_edid_has_internal_quirk(connector, EDID_QUIRK_FORCE_SCDC)) {
 		hdmi->scdc.supported = true;
 		if (hf_scds[6] & 0x40)
 			hdmi->scdc.read_request = true;
