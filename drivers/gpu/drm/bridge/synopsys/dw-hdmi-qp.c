@@ -84,7 +84,8 @@ struct dw_hdmi_qp {
 
 	/*
 	 * Guards curr_conn and tmds_char_rate, which are updated by the atomic
-	 * hooks and read from the HPD notify, and HDMI audio and FRL paths.
+	 * hooks and read from the HPD notify, and HDMI audio and FRL paths,
+	 * and the audio stream state.
 	 */
 	struct mutex mutex;
 	struct drm_connector *curr_conn;
@@ -92,6 +93,25 @@ struct dw_hdmi_qp {
 	unsigned long long tmds_char_rate;
 	u8 frl_rate_per_lane;
 	u8 frl_lanes;
+
+	/*
+	 * Serializes the audio callbacks with the audio infoframe update from
+	 * the bridge enable path. Taken before mutex, as the HDMI helper calls
+	 * back into the bridge under its own lock.
+	 */
+	struct mutex audio_lock;
+
+	/*
+	 * Audio stream, applied to the hardware whenever the output is up.
+	 * Written under both locks, infoframe_sent under mutex only.
+	 */
+	struct {
+		bool active;
+		bool prepared;
+		bool infoframe_sent;
+		struct hdmi_codec_daifmt fmt;
+		struct hdmi_codec_params hparms;
+	} audio;
 
 	bool no_hpd;
 };
@@ -268,16 +288,46 @@ static void dw_hdmi_qp_set_sample_rate(struct dw_hdmi_qp *hdmi, unsigned long lo
 	dw_hdmi_qp_set_cts_n(hdmi, cts, n);
 }
 
+/* Program the audio stream state into the hardware, with the output up */
+static void dw_hdmi_qp_audio_apply(struct dw_hdmi_qp *hdmi)
+	__must_hold(&hdmi->mutex)
+{
+	bool ref2stream;
+
+	if (!hdmi->audio.active)
+		return;
+
+	dw_hdmi_qp_mod(hdmi, 0, AVP_DATAPATH_PACKET_AUDIO_SWDISABLE, GLOBAL_SWDISABLE);
+
+	if (!hdmi->audio.prepared)
+		return;
+
+	ref2stream = hdmi->audio.fmt.bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE;
+
+	dw_hdmi_qp_set_audio_interface(hdmi, &hdmi->audio.fmt, &hdmi->audio.hparms);
+	dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate,
+				   hdmi->audio.hparms.sample_rate);
+	dw_hdmi_qp_set_channel_status(hdmi, hdmi->audio.hparms.iec.status,
+				      ref2stream);
+}
+
+/*
+ * The audio callbacks accept a stream while the output is down, as a sound
+ * server may set up a PCM before the display is lit, but touch the registers
+ * only with the TMDS clock running. The bridge enable path applies the rest.
+ */
 static int dw_hdmi_qp_audio_enable(struct drm_bridge *bridge,
 				   struct drm_connector *connector)
 {
 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
 
+	guard(mutex)(&hdmi->audio_lock);
 	guard(mutex)(&hdmi->mutex);
-	if (!hdmi->tmds_char_rate)
-		return -EOPNOTSUPP;
+	hdmi->audio.active = true;
+	hdmi->audio.prepared = false;
 
-	dw_hdmi_qp_mod(hdmi, 0, AVP_DATAPATH_PACKET_AUDIO_SWDISABLE, GLOBAL_SWDISABLE);
+	if (hdmi->tmds_char_rate)
+		dw_hdmi_qp_audio_apply(hdmi);
 
 	return 0;
 }
@@ -288,23 +338,20 @@ static int dw_hdmi_qp_audio_prepare(struct drm_bridge *bridge,
 				    struct hdmi_codec_params *hparms)
 {
 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
-	bool ref2stream = false;
 
+	if (fmt->bit_clk_provider | fmt->frame_clk_provider) {
+		dev_err(hdmi->dev, "unsupported clock settings\n");
+		return -EINVAL;
+	}
+
+	guard(mutex)(&hdmi->audio_lock);
 	scoped_guard(mutex, &hdmi->mutex) {
-		if (!hdmi->tmds_char_rate)
-			return -EOPNOTSUPP;
+		hdmi->audio.fmt = *fmt;
+		hdmi->audio.hparms = *hparms;
+		hdmi->audio.prepared = true;
 
-		if (fmt->bit_clk_provider | fmt->frame_clk_provider) {
-			dev_err(hdmi->dev, "unsupported clock settings\n");
-			return -EINVAL;
-		}
-
-		if (fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
-			ref2stream = true;
-
-		dw_hdmi_qp_set_audio_interface(hdmi, fmt, hparms);
-		dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate, hparms->sample_rate);
-		dw_hdmi_qp_set_channel_status(hdmi, hparms->iec.status, ref2stream);
+		if (hdmi->tmds_char_rate)
+			dw_hdmi_qp_audio_apply(hdmi);
 	}
 
 	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector, &hparms->cea);
@@ -334,11 +381,38 @@ static void dw_hdmi_qp_audio_disable(struct drm_bridge *bridge,
 {
 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
 
+	guard(mutex)(&hdmi->audio_lock);
 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
 
 	guard(mutex)(&hdmi->mutex);
+	hdmi->audio.active = false;
+	hdmi->audio.prepared = false;
+
 	if (hdmi->tmds_char_rate)
 		dw_hdmi_qp_audio_disable_regs(hdmi);
+}
+
+/*
+ * Send the audio infoframe of a stream prepared before the output came up,
+ * unless the HDMI helper already did: it does not store the frame while the
+ * connector has no HDMI sink.
+ */
+static void dw_hdmi_qp_audio_send_infoframe(struct dw_hdmi_qp *hdmi,
+					    struct drm_connector *connector)
+	__must_hold(&hdmi->audio_lock)
+{
+	int ret;
+
+	scoped_guard(mutex, &hdmi->mutex) {
+		if (!hdmi->audio.active || !hdmi->audio.prepared ||
+		    hdmi->audio.infoframe_sent)
+			return;
+	}
+
+	ret = drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
+								      &hdmi->audio.hparms.cea);
+	if (ret)
+		dev_warn(hdmi->dev, "Failed to send audio infoframe: %d\n", ret);
 }
 
 static int dw_hdmi_qp_i2c_read(struct dw_hdmi_qp *hdmi,
@@ -614,12 +688,16 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
 			hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
 			hdmi->frl_rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
 			hdmi->frl_lanes = conn_state->hdmi.frl_lanes;
+			dw_hdmi_qp_audio_apply(hdmi);
 		}
 	}
 
 	dw_hdmi_qp_mod(hdmi, HDCP2_BYPASS, HDCP2_BYPASS, HDCP2LOGIC_CONFIG0);
 
 	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
+
+	scoped_guard(mutex, &hdmi->audio_lock)
+		dw_hdmi_qp_audio_send_infoframe(hdmi, connector);
 
 	ret = drm_connector_hdmi_enable_frl(connector, conn_state);
 	if (ret)
@@ -640,6 +718,7 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 			hdmi->curr_conn = NULL;
 		}
 		hdmi->tmds_char_rate = 0;
+		hdmi->audio.infoframe_sent = false;
 	}
 
 	connector = drm_atomic_get_old_connector_for_encoder(state, bridge->encoder);
@@ -862,6 +941,7 @@ static int dw_hdmi_qp_bridge_clear_audio_infoframe(struct drm_bridge *bridge)
 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
 
 	guard(mutex)(&hdmi->mutex);
+	hdmi->audio.infoframe_sent = false;
 	if (!hdmi->tmds_char_rate)
 		return 0;
 
@@ -962,9 +1042,10 @@ static int dw_hdmi_qp_bridge_write_audio_infoframe(struct drm_bridge *bridge,
 {
 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
 
+	/* Sent by the bridge enable path once the output is up */
 	guard(mutex)(&hdmi->mutex);
 	if (!hdmi->tmds_char_rate)
-		return -EOPNOTSUPP;
+		return 0;
 
 	dw_hdmi_qp_clear_audio_infoframe_regs(hdmi);
 
@@ -991,6 +1072,8 @@ static int dw_hdmi_qp_bridge_write_audio_infoframe(struct drm_bridge *bridge,
 
 	/* Enable AUDS */
 	dw_hdmi_qp_mod(hdmi, PKTSCHED_AUDS_TX_EN, PKTSCHED_AUDS_TX_EN, PKTSCHED_PKT_EN);
+
+	hdmi->audio.infoframe_sent = true;
 
 	return 0;
 }
@@ -1288,6 +1371,10 @@ struct dw_hdmi_qp *dw_hdmi_qp_bind(struct platform_device *pdev,
 		return ERR_CAST(hdmi);
 
 	ret = devm_mutex_init(dev, &hdmi->mutex);
+	if (ret)
+		return ERR_PTR(ret);
+
+	ret = devm_mutex_init(dev, &hdmi->audio_lock);
 	if (ret)
 		return ERR_PTR(ret);
 
