@@ -7,6 +7,30 @@ stages:
   - generate
   - lava
 
+Flipper One MCU KUnit:
+  stage: test
+  needs: []
+  tags:
+    - ultra-heavyweight
+  variables:
+    DEBIAN_FRONTEND: noninteractive
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends build-essential gcc-aarch64-linux-gnu
+        qemu-system-arm python3 bc bison flex libelf-dev libssl-dev
+  script:
+    - python3 tools/testing/kunit/kunit.py run --arch=arm64 --cross_compile=aarch64-linux-gnu-
+        --kunitconfig=tools/testing/kunit/configs/flipper_one_mcu.config
+        --jobs="$(nproc)" --timeout=120 --junit=mcu.xml flipper-one-mcu
+  artifacts:
+    when: always
+    reports:
+      junit: mcu.xml
+    paths:
+      - mcu.xml
+      - .kunit/test.log
+      - .kunit/.config
+
 check devicetrees:
   stage: build
   tags:
