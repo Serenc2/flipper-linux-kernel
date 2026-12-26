@@ -18,7 +18,7 @@ static void fomcu_commands_volatile(struct kunit *test)
 	const struct regmap_access_table *table = fomcu_regmap_config.volatile_table;
 
 	KUNIT_ASSERT_NOT_NULL(test, table);
-	KUNIT_EXPECT_TRUE(test, regmap_check_range_table(NULL, FOMCU_REG_HAPTIC, table));
+	KUNIT_EXPECT_FALSE(test, regmap_check_range_table(NULL, FOMCU_REG_HAPTIC, table));
 	KUNIT_EXPECT_TRUE(test, regmap_check_range_table(NULL, FOMCU_REG_SYSRST_MODE, table));
 }
 
