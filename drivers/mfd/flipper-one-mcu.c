@@ -433,3 +433,7 @@ module_i2c_driver(fomcu_driver);
 MODULE_DESCRIPTION("Flipper One MCU driver");
 MODULE_AUTHOR("Alexey Charkov <alchark@flipper.net>");
 MODULE_LICENSE("GPL");
+
+#ifdef CONFIG_MFD_FLIPPER_ONE_KUNIT_TEST
+#include "flipper-one-mcu-test.c"
+#endif
