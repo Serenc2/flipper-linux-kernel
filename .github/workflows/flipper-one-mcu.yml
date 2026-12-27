@@ -19,11 +19,18 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-system-arm bc bison flex libelf-dev libssl-dev
-      - name: Run MCU suite on the checked-out kernel
+      - name: Run MCU suite and verify the negative control on its branch
         run: |
+          status=0
+          rm -f mcu.xml
           python3 tools/testing/kunit/kunit.py run --arch=arm64 --cross_compile=aarch64-linux-gnu- \
             --kunitconfig=tools/testing/kunit/configs/flipper_one_mcu.config \
-            --jobs="$(nproc)" --timeout=120 --junit=mcu.xml flipper-one-mcu
+            --jobs="$(nproc)" --timeout=120 --junit=mcu.xml flipper-one-mcu || status=$?
+          if [[ "$GITHUB_REF" == refs/heads/poseidon/mcu-kunit-negative ]]; then
+            python3 .github/check_mcu_negative.py "$status" mcu.xml
+          else
+            exit "$status"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
